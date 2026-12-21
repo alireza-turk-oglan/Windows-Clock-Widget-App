@@ -5,4 +5,5 @@ build/
 dist/
 release/
 version.txt
+version_info.txt
 *.spec

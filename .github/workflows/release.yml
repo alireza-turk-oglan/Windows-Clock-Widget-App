@@ -43,10 +43,12 @@ jobs:
       - name: Build executable
         shell: pwsh
         run: |
+          python installer\version_info.py $env:APP_VERSION
           $options = @("--noconfirm", "--clean", "--windowed",
                        "--name", "JalaliTaskbarClock", "--collect-data", "tzdata",
                        "--add-data", "fonts;fonts", "--add-data", "version.txt;.",
-                       "--exclude-module", "ssl", "--exclude-module", "_ssl")
+                       "--exclude-module", "ssl", "--exclude-module", "_ssl",
+                       "--version-file", "version_info.txt")
           if (Test-Path icon.ico) { $options += "--icon", "icon.ico", "--add-data", "icon.ico;." }
           pyinstaller @options jalali_clock.py
 
