@@ -1,0 +1,86 @@
+# @format
+
+name: Build and release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version number, e.g. 1.0.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Resolve version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { $env:INPUT_VERSION }
+          $version = $version.Trim() -replace "^v", ""
+          if ($version -notmatch "^\d+\.\d+\.\d+$") { throw "Version must look like 1.0.0, got '$version'" }
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
+          Set-Content version.txt $version -Encoding ascii
+
+      - name: Build executable
+        shell: pwsh
+        run: |
+          $options = @("--noconfirm", "--clean", "--windowed",
+                       "--name", "JalaliTaskbarClock", "--collect-data", "tzdata",
+                       "--add-data", "fonts;fonts", "--add-data", "version.txt;.",
+                       "--exclude-module", "ssl", "--exclude-module", "_ssl")
+          if (Test-Path icon.ico) { $options += "--icon", "icon.ico", "--add-data", "icon.ico;." }
+          pyinstaller @options jalali_clock.py
+
+      - name: Remove unused Qt files
+        shell: pwsh
+        run: |
+          $qt = "dist\JalaliTaskbarClock\_internal\PySide6"
+          $unused = "opengl32sw.dll", "Qt6Qml*.dll", "Qt6Quick*.dll", "Qt6OpenGL.dll",
+                    "Qt6Pdf.dll", "Qt6Network.dll", "Qt6VirtualKeyboard.dll", "translations",
+                    "plugins\platforminputcontexts", "plugins\imageformats\qpdf.dll",
+                    "plugins\tls", "plugins\networkinformation", "plugins\generic"
+          foreach ($item in $unused) {
+            Remove-Item "$qt\$item" -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          $size = (Get-ChildItem dist -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
+          "Installed size: {0:N0} MB" -f $size
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          & $iscc.FullName "/DAppVersion=$env:APP_VERSION" installer\setup.iss
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v$env:APP_VERSION" }
+          $installer = (Get-ChildItem release\*.exe).FullName
+          $notes = "Developer : Alireza Hosseinzadeh"
+          gh release create $tag $installer --target $env:GITHUB_SHA --title $tag --notes $notes

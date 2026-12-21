@@ -1,0 +1,1059 @@
+"""Jalali (Persian) clock, date and calendar for the Windows 11 taskbar.
+
+Left-click the clock or tray icon for the calendar, right-click for the menu.
+"""
+import sys
+import os
+import json
+import time
+import ctypes
+from datetime import date, datetime
+from zoneinfo import ZoneInfo, available_timezones
+
+from PySide6.QtCore import Qt, QTimer, QPoint, QRect
+from PySide6.QtGui import (QPainter, QColor, QFont, QFontMetrics, QIcon,
+                           QPixmap, QActionGroup, QGuiApplication, QCursor,
+                           QFontDatabase)
+from PySide6.QtWidgets import (QApplication, QWidget, QMenu, QSystemTrayIcon,
+                               QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
+                               QGroupBox, QComboBox, QRadioButton, QButtonGroup,
+                               QCheckBox, QSpinBox, QSlider, QPushButton, QLabel,
+                               QGridLayout, QMessageBox)
+
+# Menu and dialog fonts; the first one installed wins.
+UI_FONT_FAMILIES = ["Mikhak", "Mikhak FD", "Segoe UI", "Tahoma"]
+UI_FONT_SIZE_PT = 10
+MIN_FONT, MAX_FONT = 8, 40
+
+APP_NAME = "JalaliTaskbarClock"
+IS_WIN = sys.platform == "win32"
+DEVELOPER = "Alireza Hosseinzadeh"
+REPO_URL = "https://github.com/alireza-turk-oglan/Windows-Clock-Widget-App"
+
+# --- Jalali calendar ----------------------------------------------------------
+J_MONTHS = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+            "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"]
+# Indexed by date.weekday(): Monday is 0.
+J_WEEKDAYS = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"]
+FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def gregorian_to_jalali(gy, gm, gd):
+    g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    gy2 = gy + 1 if gm > 2 else gy
+    days = (355666 + 365 * gy + (gy2 + 3) // 4 - (gy2 + 99) // 100
+            + (gy2 + 399) // 400 + gd + g_d_m[gm - 1])
+    jy = -1595 + 33 * (days // 12053)
+    days %= 12053
+    jy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
+    if days < 186:
+        jm = 1 + days // 31
+        jd = 1 + days % 31
+    else:
+        jm = 7 + (days - 186) // 30
+        jd = 1 + (days - 186) % 30
+    return jy, jm, jd
+
+
+def jalali_to_gregorian(jy, jm, jd):
+    jy += 1595
+    days = (-355668 + 365 * jy + (jy // 33) * 8 + (jy % 33 + 3) // 4 + jd
+            + ((jm - 1) * 31 if jm < 7 else (jm - 7) * 30 + 186))
+    gy = 400 * (days // 146097)
+    days %= 146097
+    if days > 36524:
+        days -= 1
+        gy += 100 * (days // 36524)
+        days %= 36524
+        if days >= 365:
+            days += 1
+    gy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        gy += (days - 1) // 365
+        days = (days - 1) % 365
+    gd = days + 1
+    leap = (gy % 4 == 0 and gy % 100 != 0) or gy % 400 == 0
+    lengths = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    gm = 1
+    for n in lengths:
+        if gd <= n:
+            break
+        gd -= n
+        gm += 1
+    return gy, gm, gd
+
+
+def jalali_month_length(jy, jm):
+    """Number of days in a Jalali month."""
+    next_y, next_m = (jy + 1, 1) if jm == 12 else (jy, jm + 1)
+    return (date(*jalali_to_gregorian(next_y, next_m, 1))
+            - date(*jalali_to_gregorian(jy, jm, 1))).days
+
+
+def format_now(cfg, now=None):
+    """Return (time text, date text, tooltip) for the current settings."""
+    try:
+        tz = ZoneInfo(cfg["tz"])
+    except Exception:
+        tz = ZoneInfo("Asia/Tehran")
+    now = now or datetime.now(tz)
+    jy, jm, jd = gregorian_to_jalali(now.year, now.month, now.day)
+    wd = J_WEEKDAYS[now.weekday()]
+
+    if cfg["hour24"]:
+        fmt = "%H:%M:%S" if cfg["seconds"] else "%H:%M"
+        t = now.strftime(fmt)
+    else:
+        h12 = now.hour % 12 or 12
+        t = f"{h12:02d}:{now.minute:02d}"
+        if cfg["seconds"]:
+            t += f":{now.second:02d}"
+        t += " ق.ظ" if now.hour < 12 else " ب.ظ"
+
+    if cfg["date_style"] == "long":
+        d = f"{wd} {jd} {J_MONTHS[jm - 1]} {jy}"
+    else:
+        d = f"{jy:04d}/{jm:02d}/{jd:02d}"
+
+    tip = (f"{wd} {jd} {J_MONTHS[jm - 1]} {jy}\n"
+           f"{now.strftime('%Y-%m-%d')}  ({cfg['tz']}, UTC{now.strftime('%z')})")
+
+    if cfg["persian_digits"]:
+        t, d, tip = (x.translate(FA_DIGITS) for x in (t, d, tip))
+    return t, d, tip
+
+
+# --- Configuration ------------------------------------------------------------
+DEFAULTS = {
+    "tz": "Asia/Tehran",
+    "mode": "overlay",       # "overlay" covers the Windows clock, "beside" sits next to it
+    "seconds": True,
+    "hour24": True,
+    "persian_digits": False,
+    "date_style": "short",   # "short" (numeric) or "long" (with month name)
+    "align": "center",       # "right", "center" or "left"
+    "font_size": 13,         # pixels
+    "trim_top": 1,           # physical pixels removed from the top
+    "offset": 0,             # horizontal shift, positive moves left
+    "cover_width": 96,       # minimum width
+    "cal_font": "Vazir",     # "" uses the application font
+    "cal_font_size": 12,     # points
+}
+
+CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+
+
+def resource_path(name):
+    """Path of a bundled file, both from source and from a PyInstaller build."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def load_bundled_fonts():
+    """Register the fonts shipped in the fonts folder; no system install needed."""
+    folder = resource_path("fonts")
+    if not os.path.isdir(folder):
+        return
+    for name in os.listdir(folder):
+        if name.lower().endswith(".ttf"):
+            QFontDatabase.addApplicationFont(os.path.join(folder, name))
+
+
+def app_version():
+    """Version written by the release build; "dev" when run from source."""
+    try:
+        with open(resource_path("version.txt"), encoding="utf-8-sig") as f:
+            return f.read().strip()
+    except OSError:
+        return "dev"
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+COMMON_ZONES = [
+    ("تهران", "Asia/Tehran"),
+    ("UTC", "UTC"),
+    ("برلین", "Europe/Berlin"),
+]
+
+# --- Windows integration ------------------------------------------------------
+if IS_WIN:
+    from ctypes import wintypes
+    import winreg
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND,
+                                     wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowExW.restype = wintypes.HWND
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                    wintypes.UINT]
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+
+    HWND_TOPMOST = wintypes.HWND(-1)
+    SWP_NOACTIVATE = 0x0010
+    SWP_SHOWWINDOW = 0x0040
+    SWP_NOZORDER = 0x0004
+    RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+    def win_rect(hwnd):
+        r = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(r))
+        return r.left, r.top, r.right, r.bottom
+
+    def win_class(hwnd):
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, buf, 256)
+        return buf.value
+
+    def screen_size_px():
+        return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+
+    def taskbar_band(dpr):
+        """Return (top, height) of the bottom taskbar in physical pixels.
+
+        Derived from the work area because Shell_TrayWnd can report a height
+        larger than the visible taskbar on Windows 11.
+        """
+        sh = user32.GetSystemMetrics(1)
+        wa = wintypes.RECT()
+        user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0)  # SPI_GETWORKAREA
+        h = sh - wa.bottom
+        if not (16 * dpr <= h <= 200 * dpr):      # auto-hidden or implausible value
+            h = int(round(48 * dpr))              # Windows 11 default height
+        return sh - h, h
+
+    def fullscreen_app_active():
+        fg = user32.GetForegroundWindow()
+        if not fg:
+            return False
+        if win_class(fg) in ("Progman", "WorkerW", "Shell_TrayWnd",
+                             "Shell_SecondaryTrayWnd"):
+            return False
+        l, t, r, b = win_rect(fg)
+        sw, sh = screen_size_px()
+        return l <= 0 and t <= 0 and r >= sw and b >= sh
+
+    def system_uses_light_theme():
+        try:
+            with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+                return winreg.QueryValueEx(k, "SystemUsesLightTheme")[0] == 1
+        except Exception:
+            return False
+
+    def autostart_command():
+        if getattr(sys, "frozen", False):
+            return f'"{sys.executable}"'
+        exe = sys.executable
+        pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(pyw):
+            exe = pyw
+        return f'"{exe}" "{os.path.abspath(__file__)}"'
+
+    def is_autostart():
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+                winreg.QueryValueEx(k, APP_NAME)
+                return True
+        except OSError:
+            return False
+
+    def set_autostart(enable):
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            if enable:
+                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, APP_NAME)
+                except FileNotFoundError:
+                    pass
+
+    def already_running():
+        h = kernel32.CreateMutexW(None, False, "Local\\" + APP_NAME + "_Mutex")
+        already_running._h = h  # keep the handle alive
+        return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+else:
+    def system_uses_light_theme(): return False
+    def is_autostart(): return False
+    def set_autostart(enable): pass
+    def already_running(): return False
+    def fullscreen_app_active(): return False
+
+
+_theme_cache = [0.0, False]
+
+
+def is_light_theme():
+    """Cached theme lookup; reads the registry at most every 5 seconds."""
+    now = time.monotonic()
+    if now - _theme_cache[0] > 5:
+        _theme_cache[0], _theme_cache[1] = now, system_uses_light_theme()
+    return _theme_cache[1]
+
+
+# --- Settings dialog ----------------------------------------------------------
+class SettingsDialog(QDialog):
+    def __init__(self, clock):
+        super().__init__(None)
+        self.clock = clock
+        self._syncing = False
+        self._placed = False
+        self.pending = {}             # previewed but not yet saved
+        self.saved = dict(clock.cfg)  # restored on cancel
+        self.setWindowTitle("تنظیمات ساعت شمسی")
+        self.setMinimumWidth(440)
+        root = QVBoxLayout(self)
+
+        g = QGroupBox("منطقه زمانی")
+        gl = QVBoxLayout(g)
+        self.tz = QComboBox()
+        self.tz.setEditable(True)
+        self.tz.setInsertPolicy(QComboBox.NoInsert)
+        self.tz.setLayoutDirection(Qt.LeftToRight)
+        common = [z for _, z in COMMON_ZONES]
+        rest = sorted(z for z in available_timezones()
+                      if ("/" in z or z == "UTC") and z not in common)
+        self.tz.addItems(common + rest)
+        comp = self.tz.completer()
+        comp.setFilterMode(Qt.MatchContains)
+        comp.setCaseSensitivity(Qt.CaseInsensitive)
+        self.tz.activated.connect(lambda i: self.apply("tz", self.tz.itemText(i)))
+        gl.addWidget(self.tz)
+        root.addWidget(g)
+
+        g = QGroupBox("جایگاه روی نوار وظیفه")
+        gl = QVBoxLayout(g)
+        self.radios = {}
+        self._radios(gl, "mode", [("کنار ساعت ویندوز", "beside"),
+                                  ("روی ساعت ویندوز (پوشاندن)", "overlay")])
+        form = QFormLayout()
+        self.offset = self._spin(-2000, 2000, "offset")
+        self.width_ = self._spin(40, 400, "cover_width")
+        self.trim = self._spin(0, 12, "trim_top")
+        form.addRow("جابه‌جایی افقی (مثبت = به چپ):", self.offset)
+        form.addRow("حداقل عرض:", self.width_)
+        form.addRow("کم‌کردن ارتفاع از بالا:", self.trim)
+        gl.addLayout(form)
+        root.addWidget(g)
+
+        g = QGroupBox("ظاهر")
+        gl = QVBoxLayout(g)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("چینش متن:"))
+        self._radios(row, "align", [("راست‌چین", "right"), ("وسط‌چین", "center"),
+                                    ("چپ‌چین", "left")])
+        gl.addLayout(row)
+
+        zoom = QHBoxLayout()
+        zoom.addWidget(QLabel("بزرگنمایی:"))
+        box = QWidget()
+        box.setLayoutDirection(Qt.LeftToRight)
+        bl = QHBoxLayout(box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        self.minus = QPushButton("−")
+        self.plus = QPushButton("+")
+        for b_ in (self.minus, self.plus):
+            b_.setFixedWidth(32)
+            b_.setAutoRepeat(True)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(MIN_FONT, MAX_FONT)
+        self.fs_spin = QSpinBox()
+        self.fs_spin.setRange(MIN_FONT, MAX_FONT)
+        self.fs_spin.setSuffix(" px")
+        self.fs_spin.setLayoutDirection(Qt.LeftToRight)
+        self.fs_spin.setMinimumWidth(100)
+        bl.addWidget(self.minus)
+        bl.addWidget(self.slider, 1)
+        bl.addWidget(self.plus)
+        bl.addWidget(self.fs_spin)
+        zoom.addWidget(box, 1)
+        gl.addLayout(zoom)
+        self.slider.valueChanged.connect(self._on_font)
+        self.fs_spin.valueChanged.connect(self._on_font)
+        self.minus.clicked.connect(lambda: self.fs_spin.stepBy(-1))
+        self.plus.clicked.connect(lambda: self.fs_spin.stepBy(1))
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("قالب تاریخ:"))
+        self._radios(row, "date_style", [("عددی", "short"), ("متنی", "long")])
+        gl.addLayout(row)
+
+        self.checks = {}
+        for text, key in (("نمایش ثانیه", "seconds"), ("ساعت ۲۴ ساعته", "hour24"),
+                          ("ارقام فارسی", "persian_digits")):
+            cb = QCheckBox(text)
+            cb.toggled.connect(lambda on, k=key: self.apply(k, on))
+            self.checks[key] = cb
+            gl.addWidget(cb)
+        root.addWidget(g)
+
+        g = QGroupBox("تقویم")
+        form = QFormLayout(g)
+        self.cal_font = QComboBox()
+        self.cal_font.addItem("پیش‌فرض", "")
+        for family in QFontDatabase.families():
+            self.cal_font.addItem(family, family)
+        self.cal_font.activated.connect(
+            lambda i: self.apply("cal_font", self.cal_font.itemData(i)))
+        self.cal_size = QSpinBox()
+        self.cal_size.setRange(8, 24)
+        self.cal_size.setSuffix(" pt")
+        self.cal_size.setLayoutDirection(Qt.LeftToRight)
+        self.cal_size.setMinimumWidth(100)
+        self.cal_size.valueChanged.connect(lambda v: self.apply("cal_font_size", v))
+        form.addRow("فونت متن:", self.cal_font)
+        form.addRow("اندازه فونت:", self.cal_size)
+        root.addWidget(g)
+
+        self.auto = QCheckBox("اجرا همراه ویندوز")
+        self.auto.toggled.connect(self._on_auto)
+        self.auto.setVisible(IS_WIN)
+        root.addWidget(self.auto)
+
+        btns = QHBoxLayout()
+        reset = QPushButton("بازنشانی همه")
+        self.apply_btn = QPushButton("اعمال")
+        ok = QPushButton("تایید")
+        close = QPushButton("بستن")
+        reset.clicked.connect(self._reset)
+        self.apply_btn.clicked.connect(self.commit)
+        ok.clicked.connect(self._ok)
+        close.clicked.connect(self.close)
+        ok.setDefault(True)
+        btns.addWidget(reset)
+        btns.addStretch(1)
+        btns.addWidget(ok)
+        btns.addWidget(self.apply_btn)
+        btns.addWidget(close)
+        root.addLayout(btns)
+        self.sync()
+
+    def _radios(self, layout, key, options):
+        group = QButtonGroup(self)
+        self.radios[key] = {}
+        for text, val in options:
+            rb = QRadioButton(text)
+            group.addButton(rb)
+            layout.addWidget(rb)
+            rb.toggled.connect(lambda on, v=val: on and self.apply(key, v))
+            self.radios[key][val] = rb
+
+    def _spin(self, lo, hi, key):
+        sp = QSpinBox()
+        sp.setRange(lo, hi)
+        sp.setSuffix(" px")
+        sp.setLayoutDirection(Qt.LeftToRight)
+        sp.setMinimumWidth(100)
+        sp.valueChanged.connect(lambda v: self.apply(key, v))
+        return sp
+
+    # Live preview, save and cancel
+    def apply(self, key, value):
+        """Preview a change immediately; it is saved only by Apply or OK."""
+        if self._syncing:
+            return
+        self.pending[key] = value
+        self.apply_btn.setEnabled(True)
+        if key != "autostart":        # the registry is only written on save
+            self.clock.cfg[key] = value
+            self.clock.refresh()
+
+    def _on_font(self, v):
+        if self._syncing:
+            return
+        self._syncing = True
+        self.slider.setValue(v)
+        self.fs_spin.setValue(v)
+        self._syncing = False
+        self.apply("font_size", v)
+
+    def _on_auto(self, on):
+        self.apply("autostart", on)
+
+    def commit(self):
+        changes, self.pending = self.pending, {}
+        self.apply_btn.setEnabled(False)
+        autostart = changes.get("autostart")
+        if autostart is not None and IS_WIN:
+            set_autostart(autostart)
+        save_config(self.clock.cfg)
+        self.saved = dict(self.clock.cfg)
+
+    def _ok(self):
+        self.commit()
+        self.close()
+
+    def done(self, result):
+        """Closing without OK reverts unsaved changes."""
+        if self.pending:
+            self.pending = {}
+            self.clock.cfg.update(self.saved)
+            self.clock.refresh()
+        super().done(result)
+
+    def _reset(self):
+        self._show_values(DEFAULTS)
+        self.pending.update(DEFAULTS)
+        self.apply_btn.setEnabled(True)
+        self.clock.cfg.update(DEFAULTS)
+        self.clock.refresh()
+
+    def sync(self):
+        """Load the saved settings into the widgets."""
+        self.pending = {}
+        self.saved = dict(self.clock.cfg)
+        self._show_values(self.clock.cfg)
+        self._syncing = True
+        self.auto.setChecked(is_autostart())
+        self._syncing = False
+        self.apply_btn.setEnabled(False)
+
+    def _show_values(self, c):
+        self._syncing = True
+        if self.tz.findText(c["tz"]) < 0:
+            self.tz.insertItem(0, c["tz"])
+        self.tz.setCurrentText(c["tz"])
+        for key, d in self.radios.items():
+            if c[key] in d:
+                d[c[key]].setChecked(True)
+        self.offset.setValue(int(c["offset"]))
+        self.width_.setValue(int(c["cover_width"]))
+        self.trim.setValue(int(c["trim_top"]))
+        self.slider.setValue(int(c["font_size"]))
+        self.fs_spin.setValue(int(c["font_size"]))
+        for key, cb in self.checks.items():
+            cb.setChecked(bool(c[key]))
+        self.cal_font.setCurrentIndex(max(0, self.cal_font.findData(c["cal_font"])))
+        self.cal_size.setValue(int(c["cal_font_size"]))
+        self._syncing = False
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not self._placed:           # center on screen, away from the taskbar
+            self._placed = True
+            avail = QGuiApplication.primaryScreen().availableGeometry()
+            self.adjustSize()
+            self.move(avail.center() - self.rect().center())
+
+
+# --- Calendar popup -----------------------------------------------------------
+class CalendarPopup(QWidget):
+    WEEK_HEADER = ["ش", "ی", "د", "س", "چ", "پ", "ج"]   # Saturday to Friday
+    YEAR_SPAN = 2                       # years offered before and after the current one
+
+    def __init__(self, clock):
+        super().__init__(None, Qt.Popup | Qt.FramelessWindowHint
+                         | Qt.WindowStaysOnTopHint)
+        self.clock = clock
+        self.closed_at = 0.0
+        self.year = self.month = 0
+        self.selected = None
+        self.setObjectName("calendar")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setLayoutDirection(Qt.RightToLeft)   # Saturday on the right
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+
+        self.info = QLabel()
+        self.info.setObjectName("info")
+        self.info.setAlignment(Qt.AlignCenter)
+        root.addWidget(self.info)
+
+        head = QHBoxLayout()
+        prev_btn = QPushButton("▶")
+        next_btn = QPushButton("◀")
+        prev_btn.setToolTip("ماه قبل")
+        next_btn.setToolTip("ماه بعد")
+        prev_btn.clicked.connect(lambda: self.shift_month(-1))
+        next_btn.clicked.connect(lambda: self.shift_month(1))
+        self.month_box = QComboBox()
+        self.year_box = QComboBox()
+        for box in (self.month_box, self.year_box):
+            box.setMaxVisibleItems(12)
+            box.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        for m in range(1, 13):
+            self.month_box.addItem("", m)
+        self.month_box.activated.connect(
+            lambda i: self.show_month(self.year, self.month_box.itemData(i)))
+        self.year_box.activated.connect(
+            lambda i: self.show_month(self.year_box.itemData(i), self.month))
+        head.addWidget(prev_btn)
+        head.addWidget(self.month_box, 1)
+        head.addWidget(self.year_box)
+        head.addWidget(next_btn)
+        root.addLayout(head)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.update_info)
+
+        grid = QGridLayout()
+        grid.setSpacing(2)
+        for col, name in enumerate(self.WEEK_HEADER):
+            lb = QLabel(name)
+            lb.setObjectName("weekFri" if col == 6 else "week")
+            lb.setAlignment(Qt.AlignCenter)
+            grid.addWidget(lb, 0, col)
+        self.cells = []
+        for i in range(42):                       # 6 weeks x 7 days
+            b = QPushButton()
+            b.setObjectName("day")
+            b.clicked.connect(lambda _=False, i=i: self.select_cell(i))
+            grid.addWidget(b, 1 + i // 7, i % 7)
+            self.cells.append(b)
+        root.addLayout(grid)
+
+        today_btn = QPushButton("امروز")
+        today_btn.setObjectName("todayBtn")
+        today_btn.clicked.connect(self.go_today)
+        root.addWidget(today_btn)
+
+    def now(self):
+        try:
+            tz = ZoneInfo(self.clock.cfg["tz"])
+        except Exception:
+            tz = ZoneInfo("Asia/Tehran")
+        return datetime.now(tz)
+
+    def today(self):
+        now = self.now()
+        return gregorian_to_jalali(now.year, now.month, now.day)
+
+    def num(self, value):
+        text = str(value)
+        return text.translate(FA_DIGITS) if self.clock.cfg["persian_digits"] else text
+
+    def go_today(self):
+        self.selected = self.today()
+        self.year, self.month = self.selected[:2]
+        # Rebuilt on every open so it follows the current year.
+        current = self.year
+        self.year_box.clear()
+        for y in range(current - self.YEAR_SPAN, current + self.YEAR_SPAN + 1):
+            self.year_box.addItem("", y)
+        self.refresh()
+
+    def show_month(self, year, month):
+        """Show a month, keeping the selected day where possible."""
+        if self.year_box.findData(year) < 0:      # outside the offered years
+            return
+        self.year, self.month = year, month
+        day = min(self.selected[2], jalali_month_length(year, month))
+        self.selected = (year, month, day)
+        self.refresh()
+
+    def shift_month(self, step):
+        y, m = divmod(self.year * 12 + self.month - 1 + step, 12)
+        self.show_month(y, m + 1)
+
+    def first_column(self):
+        """Column of the month's first day (Saturday is 0)."""
+        first = date(*jalali_to_gregorian(self.year, self.month, 1))
+        return (first.weekday() + 2) % 7
+
+    def select_cell(self, i):
+        self.selected = (self.year, self.month, i - self.first_column() + 1)
+        self.refresh()
+
+    def refresh(self):
+        today = self.today()
+        start = self.first_column()
+        length = jalali_month_length(self.year, self.month)
+        for i, name in enumerate(J_MONTHS):
+            self.month_box.setItemText(i, f"\u200f{self.num(i + 1)} - {name}")
+        for i in range(self.year_box.count()):
+            self.year_box.setItemText(i, self.num(self.year_box.itemData(i)))
+        self.month_box.setCurrentIndex(self.month - 1)
+        self.year_box.setCurrentIndex(self.year_box.findData(self.year))
+        for i, b in enumerate(self.cells):
+            day = i - start + 1
+            inside = 1 <= day <= length
+            b.setEnabled(inside)
+            b.setText(self.num(day) if inside else "")
+            key = (self.year, self.month, day)
+            b.setProperty("today", inside and key == today)
+            b.setProperty("selected", inside and key == self.selected)
+            b.setProperty("friday", i % 7 == 6)
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+        self.update_info()
+
+    def update_info(self):
+        now = self.now()
+        hour = now.hour if self.clock.cfg["hour24"] else now.hour % 12 or 12
+        clock = f"{hour:02d} : {now.minute:02d} : {now.second:02d}"
+        if not self.clock.cfg["hour24"]:
+            clock += " ق.ظ" if now.hour < 12 else " ب.ظ"
+        jy, jm, jd = self.selected
+        g = date(*jalali_to_gregorian(jy, jm, jd))
+        lines = (f"{jy:04d}/{jm:02d}/{jd:02d} - {clock}",
+                 f"{g.year:04d}/{g.month:02d}/{g.day:02d}")
+        # Force left-to-right order, also with Persian digits.
+        self.info.setText("\n".join(f"\u202d{self.num(x)}\u202c" for x in lines))
+
+    def apply_theme(self):
+        size = int(self.clock.cfg["cal_font_size"])
+        family = self.clock.cfg["cal_font"]
+        # The chosen font applies to text only, not to day numbers.
+        text_font = f'font-family: "{family}";' if family else ""
+        for b in self.cells:
+            b.setFixedSize(round(36 * size / 10), round(32 * size / 10))
+        if is_light_theme():
+            bg, fg, hover, border = "#f3f3f3", "#000000", "#e0e0e0", "#c8c8c8"
+            red = "#c62828"
+        else:
+            bg, fg, hover, border = "#2b2b2b", "#ffffff", "#3d3d3d", "#454545"
+            red = "#ff7b72"
+        self.setStyleSheet(f"""
+            #calendar {{ background: {bg}; border: 1px solid {border}; }}
+            QLabel, QPushButton {{ font-size: {size}pt; }}
+            QLabel, QPushButton#todayBtn {{ {text_font} }}
+            QLabel {{ color: {fg}; }}
+            QLabel#info {{ font-weight: bold; }}
+            QComboBox {{ color: {fg}; background: {bg}; border: 1px solid {border};
+                         border-radius: 4px; padding: 3px 6px; font-size: {size}pt;
+                         combobox-popup: 0; {text_font} }}
+            QComboBox QAbstractItemView {{ color: {fg}; background: {bg};
+                         selection-background-color: #1E88E5; selection-color: white; }}
+            QLabel#weekFri {{ color: {red}; }}
+            QPushButton {{ color: {fg}; background: transparent; border: 1px solid transparent;
+                           border-radius: 4px; padding: 4px 8px; }}
+            QPushButton#day {{ padding: 0; }}
+            QPushButton:hover {{ background: {hover}; }}
+            QPushButton[friday="true"] {{ color: {red}; }}
+            QPushButton[selected="true"] {{ border-color: #1E88E5; }}
+            QPushButton[today="true"] {{ background: #1E88E5; color: white; }}
+        """)
+
+    def open_at(self, anchor):
+        """Show today's month just above the anchor point."""
+        self.apply_theme()
+        self.go_today()
+        self.adjustSize()
+        screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
+        x = max(area.left() + 8,
+                min(anchor.x() - self.width() // 2, area.right() - self.width() - 8))
+        y = max(area.top() + 8,
+                min(anchor.y() - self.height() - 8, area.bottom() - self.height() - 8))
+        self.move(x, y)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.timer.start(500)
+
+    def hideEvent(self, e):
+        self.timer.stop()
+        self.closed_at = time.monotonic()
+        super().hideEvent(e)
+
+
+# --- Taskbar widget -----------------------------------------------------------
+class ClockWidget(QWidget):
+    PAD = 8
+
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.cfg = load_config()
+        self.font_ = QFont()
+        self.font_.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Tahoma"])
+        self.font_.setWeight(QFont.Normal)
+        self.font_.setHintingPreference(QFont.PreferFullHinting)
+        self.time_txt = self.date_txt = ""
+        self.logical_w = 100
+        self._last_day = None
+        self.settings = None
+
+        self.tray = QSystemTrayIcon(self)
+        self.tray_menu = QMenu()
+        self.tray_menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self.tray_menu.aboutToShow.connect(lambda: self.build_menu(self.tray_menu))
+        self.tray.setContextMenu(self.tray_menu)
+        self.calendar = CalendarPopup(self)
+        self.tray.activated.connect(self._on_tray_activated)
+
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self._on_timer)
+        self.tick(force=True)      # set the icon before showing the tray
+        self.tray.show()
+        self._schedule()
+
+    def _schedule(self):
+        # wake just after each second boundary
+        self.timer.start(1000 - datetime.now().microsecond // 1000 + 15)
+
+    def _on_timer(self):
+        self.tick()
+        self._schedule()
+
+    def dpr(self):
+        return QGuiApplication.primaryScreen().devicePixelRatio()
+
+    def tick(self, force=False):
+        self.font_.setPixelSize(int(self.cfg["font_size"]))
+        t, d, tip = format_now(self.cfg)
+        changed = force or (t, d) != (self.time_txt, self.date_txt)
+        if changed:
+            self.time_txt, self.date_txt = t, d
+            self.setToolTip(tip)
+            fm = QFontMetrics(self.font_)
+            w = max(fm.horizontalAdvance(t), fm.horizontalAdvance(d)) + 2 * self.PAD
+            w = max(w, int(self.cfg["cover_width"]))
+            self.logical_w = w
+            self.update()
+            self.update_tray_icon()
+        self.reposition()
+
+    def update_tray_icon(self):
+        now = datetime.now(ZoneInfo(self.cfg["tz"]))
+        key = (now.year, now.month, now.day, self.cfg["persian_digits"], self.cfg["tz"])
+        if key == self._last_day:
+            return
+        self._last_day = key
+        jy, jm, jd = gregorian_to_jalali(now.year, now.month, now.day)
+        txt = str(jd).translate(FA_DIGITS) if self.cfg["persian_digits"] else str(jd)
+        pm = QPixmap(64, 64)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(QColor("#1E88E5"))
+        p.setPen(Qt.NoPen)
+        p.drawRoundedRect(2, 2, 60, 60, 14, 14)
+        f = QFont(self.font_)
+        f.setPixelSize(38)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor("white"))
+        p.drawText(QRect(0, 0, 64, 64), Qt.AlignCenter, txt)
+        p.end()
+        self.tray.setIcon(QIcon(pm))
+        wd = J_WEEKDAYS[now.weekday()]
+        self.tray.setToolTip(
+            f"\u200f{wd}، {jd} {J_MONTHS[jm - 1]} {jy}".translate(FA_DIGITS))
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setLayoutDirection(Qt.RightToLeft)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        light = is_light_theme()
+        if self.cfg["mode"] == "overlay":
+            bg = QColor(243, 243, 243) if light else QColor(32, 32, 32)
+        else:
+            bg = QColor(0, 0, 0, 1)   # nearly transparent but still clickable
+        p.fillRect(self.rect(), bg)
+        p.setPen(QColor(0, 0, 0) if light else QColor(255, 255, 255))
+        p.setFont(self.font_)
+        lh = QFontMetrics(self.font_).height()
+        top = (self.height() - 2 * lh) // 2
+        amap = {"right": Qt.AlignRight, "center": Qt.AlignHCenter, "left": Qt.AlignLeft}
+        # AlignAbsolute keeps left/right literal in a right-to-left painter.
+        flags = amap.get(self.cfg["align"], Qt.AlignHCenter) | Qt.AlignAbsolute | Qt.AlignVCenter
+        w = self.width() - 2 * self.PAD
+        p.drawText(QRect(self.PAD, top, w, lh), flags, self.time_txt)
+        p.drawText(QRect(self.PAD, top + lh, w, lh), flags, self.date_txt)
+
+    def reposition(self):
+        if not IS_WIN:
+            self.resize(self.logical_w, 48)
+            if not self.isVisible():
+                self.show()
+            return
+        tray = user32.FindWindowW("Shell_TrayWnd", None)
+        sw, sh = screen_size_px()
+        if not tray:
+            self.hide()
+            return
+        l, t, r, b = win_rect(tray)
+        if t >= sh - 2 or fullscreen_app_active():   # auto-hidden or full screen
+            self.hide()
+            return
+        dpr = self.dpr()
+        notify = user32.FindWindowExW(tray, None, "TrayNotifyWnd", None)
+        nl, nt, nr, nb = win_rect(notify) if notify else (0, 0, 0, 0)
+        if (not notify) or (nr - nl) < 20 * dpr or nr > r + 2 or nl < l:
+            nr, nl = r, r - int(260 * dpr)
+
+        w = int(round(self.logical_w * dpr))
+        t, h = taskbar_band(dpr)
+        trim = max(0, min(int(self.cfg["trim_top"]), h // 2))
+        t, h = t + trim, h - trim
+        off = int(self.cfg["offset"] * dpr)
+        if self.cfg["mode"] == "overlay":
+            right = nr - off
+        else:
+            right = nl - int(4 * dpr) - off
+        x = right - w
+        if not self.isVisible():
+            self.show()
+        hwnd = int(self.winId())
+        flags = SWP_NOACTIVATE | SWP_SHOWWINDOW
+        if QApplication.activePopupWidget() is not None:
+            flags |= SWP_NOZORDER      # do not cover an open menu
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, x, t, w, h, flags)
+
+    def refresh(self):
+        self._last_day = None
+        self.tick(force=True)
+
+    def set_cfg(self, key, value):
+        """Change a setting from the menu and save it at once."""
+        self.cfg[key] = value
+        dialog = self.settings
+        if dialog is not None and dialog.isVisible():
+            # Do not persist the dialog's unsaved previews along with it.
+            dialog.saved[key] = value
+            dialog.pending.pop(key, None)
+            dialog._show_values(self.cfg)
+            save_config(dialog.saved)
+        else:
+            save_config(self.cfg)
+        self.refresh()
+
+    def build_menu(self, menu):
+        menu.clear()
+        tzm = menu.addMenu("منطقه زمانی")
+        g = QActionGroup(tzm)
+        zones = list(COMMON_ZONES)
+        if self.cfg["tz"] not in [z for _, z in zones]:
+            zones.insert(0, (self.cfg["tz"], self.cfg["tz"]))
+        for label, z in zones:
+            a = tzm.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(self.cfg["tz"] == z)
+            g.addAction(a)
+            a.triggered.connect(lambda _=False, z=z: self.set_cfg("tz", z))
+        tzm.addSeparator()
+        tzm.addAction("سایر مناطق…", lambda: self.open_settings(focus_tz=True))
+        menu.addAction("تقویم", lambda: self.calendar.open_at(QCursor.pos()))
+        menu.addAction("تنظیمات…", self.open_settings)
+        menu.addAction("درباره برنامه", self.show_about)
+        menu.addSeparator()
+        menu.addAction("خروج", self.quit)
+
+    def toggle_calendar(self, anchor):
+        if self.calendar.isVisible():
+            self.calendar.hide()
+        elif time.monotonic() - self.calendar.closed_at > 0.3:
+            # ignore the click that has just closed the popup
+            self.calendar.open_at(anchor)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            top = self.mapToGlobal(QPoint(self.width() // 2, 0))
+            self.toggle_calendar(top)
+
+    def _on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.Trigger:     # left click only
+            self.toggle_calendar(QCursor.pos())
+
+    def contextMenuEvent(self, e):
+        menu = QMenu(self)
+        menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self.build_menu(menu)
+        # open above the taskbar so the clock stays visible
+        h = menu.sizeHint().height()
+        top = self.mapToGlobal(QPoint(0, 0)).y()
+        menu.exec(QPoint(e.globalPos().x(), top - h - 4))
+
+    def open_settings(self, focus_tz=False):
+        if self.settings is None:
+            self.settings = SettingsDialog(self)
+        if not self.settings.isVisible():     # keep edits in progress
+            self.settings.sync()
+        self.settings.show()
+        self.settings.raise_()
+        self.settings.activateWindow()
+        if focus_tz:
+            self.settings.tz.setFocus()
+            self.settings.tz.lineEdit().selectAll()
+
+    def show_about(self):
+        QMessageBox.about(
+            None, "درباره برنامه",
+            f"<b>ساعت و تقویم شمسی</b><br>نسخه: {app_version()}<br>"
+            f"توسعه‌دهنده: {DEVELOPER}<br><br>"
+            f'<a href="{REPO_URL}">مخزن پروژه در گیت‌هاب</a>')
+
+    def quit(self):
+        self.tray.hide()
+        QApplication.instance().quit()
+
+
+def _log_exception(et, ev, tb):
+    """Append uncaught errors to error.log, since there is no console."""
+    try:
+        import traceback
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(os.path.join(CONFIG_DIR, "error.log"), "a", encoding="utf-8") as f:
+            f.write(datetime.now().isoformat() + "\n"
+                    + "".join(traceback.format_exception(et, ev, tb)) + "\n")
+    except Exception:
+        pass
+
+
+def main():
+    sys.excepthook = _log_exception
+    if already_running():
+        return 0
+    if IS_WIN:   # separate taskbar identity from python.exe
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_NAME)
+        except Exception:
+            pass
+    app = QApplication(sys.argv)
+    load_bundled_fonts()
+    icon_file = resource_path("icon.ico")
+    if os.path.exists(icon_file):
+        app.setWindowIcon(QIcon(icon_file))
+    app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName(APP_NAME)
+    ui_font = QFont()
+    ui_font.setFamilies(UI_FONT_FAMILIES)
+    ui_font.setPointSize(UI_FONT_SIZE_PT)
+    app.setLayoutDirection(Qt.RightToLeft)
+    app.setFont(ui_font)
+    clock = ClockWidget()  # keep a reference
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
