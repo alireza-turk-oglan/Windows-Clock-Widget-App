@@ -7,6 +7,7 @@ import os
 import json
 import time
 import ctypes
+import threading
 from datetime import date, datetime
 from zoneinfo import ZoneInfo, available_timezones
 
@@ -306,12 +307,131 @@ if IS_WIN:
         h = kernel32.CreateMutexW(None, False, "Local\\" + APP_NAME + "_Mutex")
         already_running._h = h  # keep the handle alive
         return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+
+    # Notification center (Win+N)
+    user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD,
+                                   ctypes.c_size_t]
+    user32.keybd_event.restype = None
+    user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user32.MonitorFromWindow.restype = wintypes.HANDLE
+    user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+    user32.GetDpiForWindow.restype = wintypes.UINT
+
+    VK_LWIN, VK_N, KEYEVENTF_KEYUP = 0x5B, 0x4E, 0x0002
+    FLYOUT_CLASS = "Windows.UI.Core.CoreWindow"
+    FLYOUT_TOGGLE_ID = "ExpandCollapseButton"   # chevron beside the flyout's date
+    # Logical pixels from the chevron to the bottom of the work area: about 150
+    # when the month view is collapsed, over 400 when it is expanded.
+    FLYOUT_COLLAPSED_MAX = 280
+
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+    class BstrVariant(ctypes.Structure):
+        """VARIANT holding a string; 24 bytes on 64-bit Windows."""
+        _fields_ = [("vt", ctypes.c_ushort), ("reserved", ctypes.c_ushort * 3),
+                    ("bstr", ctypes.c_void_p), ("unused", ctypes.c_void_p)]
+
+    def com_call(obj, index, *args):
+        """Call a COM method by vtable index; args are (type, value) pairs."""
+        proto = ctypes.WINFUNCTYPE(ctypes.HRESULT, *(t for t, _ in args))
+        proto(index, "com_call")(obj, *(v for _, v in args))   # OSError on failure
+
+    def com_get(obj, index, *args):
+        """Like com_call, for methods whose last parameter returns an interface."""
+        out = ctypes.c_void_p()
+        com_call(obj, index, *args, (ctypes.c_void_p, ctypes.addressof(out)))
+        return out
+
+    def com_release(*objects):
+        for obj in objects:
+            if obj:
+                ctypes.WINFUNCTYPE(ctypes.c_ulong)(2, "Release")(obj)
+
+    def toggle_extent(button, hwnd):
+        """Logical pixels from the chevron's middle to the work area's bottom."""
+        r = wintypes.RECT()
+        com_call(button, 43, (ctypes.c_void_p, ctypes.addressof(r)))  # BoundingRectangle
+        if r.bottom <= r.top:                # not laid out yet
+            return None
+        info = MonitorInfo(cbSize=ctypes.sizeof(MonitorInfo))
+        user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(info))
+        scale = (user32.GetDpiForWindow(hwnd) or 96) / 96
+        return (info.rcWork.bottom - (r.top + r.bottom) / 2) / scale
+
+    def collapse_flyout_calendar(timeout=3.0):
+        """Collapse the month view of the notification center once it is open.
+
+        Windows has no setting for this, so the flyout's own chevron is pressed
+        through UI Automation. Windows then remembers the collapsed state.
+        """
+        ole32, oleaut32 = ctypes.OleDLL("ole32"), ctypes.WinDLL("oleaut32")
+        ole32.CoUninitialize.restype = None
+        oleaut32.SysAllocString.argtypes = [wintypes.LPCWSTR]
+        oleaut32.SysAllocString.restype = ctypes.c_void_p
+        oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+        oleaut32.SysFreeString.restype = None
+        clsid, iid = (ctypes.c_byte * 16)(), (ctypes.c_byte * 16)()
+        ole32.CLSIDFromString("{FF48DBA4-60EF-4201-AA87-54103EEF594E}", clsid)
+        ole32.CLSIDFromString("{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}", iid)
+
+        ole32.CoInitializeEx(None, 0)
+        uia, condition = ctypes.c_void_p(), None
+        name = oleaut32.SysAllocString(FLYOUT_TOGGLE_ID)
+        try:
+            ole32.CoCreateInstance(clsid, None, 1, iid, ctypes.byref(uia))
+            condition = com_get(uia, 23, (ctypes.c_int, 30011),     # AutomationId ==
+                                (BstrVariant, BstrVariant(vt=8, bstr=name)))
+            deadline, previous = time.monotonic() + timeout, None
+            while time.monotonic() < deadline:
+                time.sleep(0.1)
+                hwnd = user32.GetForegroundWindow()
+                if not hwnd or win_class(hwnd) != FLYOUT_CLASS:
+                    continue
+                window = button = pattern = None
+                try:
+                    window = com_get(uia, 6, (wintypes.HWND, hwnd))  # ElementFromHandle
+                    button = com_get(window, 5, (ctypes.c_int, 4),   # FindFirst descendant
+                                     (ctypes.c_void_p, condition))
+                    extent = toggle_extent(button, hwnd) if button else None
+                    if extent is None or extent != previous:         # still animating
+                        previous = extent
+                        continue
+                    if extent > FLYOUT_COLLAPSED_MAX:
+                        pattern = com_get(button, 16, (ctypes.c_int, 10000))
+                        if pattern:
+                            com_call(pattern, 3)                     # Invoke
+                    return
+                except OSError:
+                    previous = None              # the flyout changed meanwhile; retry
+                finally:
+                    com_release(pattern, button, window)
+        finally:
+            com_release(condition, uia)
+            oleaut32.SysFreeString(name)
+            ole32.CoUninitialize()
+
+    def _collapse_quietly():
+        try:
+            collapse_flyout_calendar()
+        except OSError:
+            pass          # the notification center is open; only its size differs
+
+    def open_notification_center():
+        for key, flags in ((VK_LWIN, 0), (VK_N, 0), (VK_N, KEYEVENTF_KEYUP),
+                           (VK_LWIN, KEYEVENTF_KEYUP)):
+            user32.keybd_event(key, 0, flags, 0)
+        # Off the UI thread, so a slow shell cannot freeze the clock.
+        threading.Thread(target=_collapse_quietly, daemon=True).start()
 else:
     def system_uses_light_theme(): return False
     def is_autostart(): return False
     def set_autostart(enable): pass
     def already_running(): return False
     def fullscreen_app_active(): return False
+    def open_notification_center(): pass
 
 
 _theme_cache = [0.0, False]
@@ -964,6 +1084,9 @@ class ClockWidget(QWidget):
         tzm.addSeparator()
         tzm.addAction("سایر مناطق…", lambda: self.open_settings(focus_tz=True))
         menu.addAction("تقویم", lambda: self.calendar.open_at(QCursor.pos()))
+        # Delayed so the closing menu does not take the focus back from the flyout.
+        menu.addAction("اعلان‌های ویندوز",
+                       lambda: QTimer.singleShot(150, open_notification_center))
         menu.addAction("تنظیمات…", self.open_settings)
         menu.addAction("درباره برنامه", self.show_about)
         menu.addSeparator()
