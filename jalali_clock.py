@@ -255,16 +255,48 @@ if IS_WIN:
             h = int(round(48 * dpr))              # Windows 11 default height
         return sh - h, h
 
+    # Shell windows that may span the screen while the taskbar stays visible:
+    # the desktop, Start, search, notification center, Task View and Alt+Tab.
+    SHELL_CLASSES = frozenset((
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow",
+        "MultitaskingViewFrame", "ForegroundStaging"))
+
     def fullscreen_app_active():
         fg = user32.GetForegroundWindow()
         if not fg:
             return False
-        if win_class(fg) in ("Progman", "WorkerW", "Shell_TrayWnd",
-                             "Shell_SecondaryTrayWnd"):
+        if win_class(fg) in SHELL_CLASSES:
             return False
         l, t, r, b = win_rect(fg)
         sw, sh = screen_size_px()
         return l <= 0 and t <= 0 and r >= sw and b >= sh
+
+    WinEventProc = ctypes.WINFUNCTYPE(
+        None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND, wintypes.LONG,
+        wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
+    user32.SetWinEventHook.argtypes = [wintypes.DWORD, wintypes.DWORD,
+                                       wintypes.HMODULE, WinEventProc,
+                                       wintypes.DWORD, wintypes.DWORD,
+                                       wintypes.DWORD]
+    user32.SetWinEventHook.restype = wintypes.HANDLE
+
+    def watch_foreground(callback):
+        """Call callback() on this thread whenever another window is activated."""
+        proc = WinEventProc(lambda *_: callback())
+        watch_foreground._proc = proc  # keep the callback alive
+        # EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT
+        user32.SetWinEventHook(3, 3, None, proc, 0, 0, 0)
+
+    kernel32.GetLocalTime.argtypes = [ctypes.c_void_p]
+    kernel32.GetLocalTime.restype = None
+
+    def system_now():
+        """The Windows clock; follows time zone changes made while running."""
+        st = (wintypes.WORD * 8)()     # SYSTEMTIME
+        kernel32.GetLocalTime(st)
+        year, month, _, day, hour, minute, second, ms = st
+        return datetime(year, month, day, hour, minute, second, ms * 1000)
 
     def system_uses_light_theme():
         try:
@@ -432,6 +464,8 @@ else:
     def already_running(): return False
     def fullscreen_app_active(): return False
     def open_notification_center(): pass
+    def watch_foreground(callback): pass
+    def system_now(): return datetime.now()
 
 
 _theme_cache = [0.0, False]
@@ -833,16 +867,23 @@ class CalendarPopup(QWidget):
 
         self.update_info()
 
-    def update_info(self):
-        now = self.now()
+    def clock_text(self, now):
         hour = now.hour if self.clock.cfg["hour24"] else now.hour % 12 or 12
-        clock = f"{hour:02d} : {now.minute:02d} : {now.second:02d}"
+        text = f"{hour:02d} : {now.minute:02d} : {now.second:02d}"
         if not self.clock.cfg["hour24"]:
-            clock += " ق.ظ" if now.hour < 12 else " ب.ظ"
+            text += " ق.ظ" if now.hour < 12 else " ب.ظ"
+        return text
+
+    def update_info(self):
+        """Jalali date with the chosen zone's time, Gregorian with Windows' own."""
+        system = system_now()
         jy, jm, jd = self.selected
-        g = date(*jalali_to_gregorian(jy, jm, jd))
-        lines = (f"{jy:04d}/{jm:02d}/{jd:02d} - {clock}",
-                 f"{g.year:04d}/{g.month:02d}/{g.day:02d}")
+        if self.selected == self.today():
+            g = system.date()      # may differ from the chosen zone's date
+        else:
+            g = date(*jalali_to_gregorian(jy, jm, jd))
+        lines = (f"{jy:04d}/{jm:02d}/{jd:02d} - {self.clock_text(self.now())}",
+                 f"{g.year:04d}/{g.month:02d}/{g.day:02d} - {self.clock_text(system)}")
         # Force left-to-right order, also with Persian digits.
         self.info.setText("\n".join(f"\u202d{self.num(x)}\u202c" for x in lines))
 
@@ -906,6 +947,8 @@ class CalendarPopup(QWidget):
 # --- Taskbar widget -----------------------------------------------------------
 class ClockWidget(QWidget):
     PAD = 8
+    HIDDEN_POLL_MS = 200           # check interval while waiting for the taskbar
+    RAISE_DELAYS_MS = (0, 60, 250) # the shell may raise the taskbar a bit later
 
     def __init__(self):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -921,25 +964,43 @@ class ClockWidget(QWidget):
         self.logical_w = 100
         self._last_day = None
         self.settings = None
+        self.tray = self.calendar = None
 
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setTimerType(Qt.PreciseTimer)
+        self.timer.timeout.connect(self._on_timer)
+        self.tick(force=True)
+        self._schedule()
+
+    def finish_startup(self):
+        """Create everything that is not needed to show the clock itself.
+
+        Adding a tray icon can block for seconds while Windows is signing in,
+        so it runs only after the clock is on screen.
+        """
+        self.calendar = CalendarPopup(self)
         self.tray = QSystemTrayIcon(self)
         self.tray_menu = QMenu()
         self.tray_menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         self.tray_menu.aboutToShow.connect(lambda: self.build_menu(self.tray_menu))
         self.tray.setContextMenu(self.tray_menu)
-        self.calendar = CalendarPopup(self)
         self.tray.activated.connect(self._on_tray_activated)
-
-        self.timer = QTimer(self)
-        self.timer.setSingleShot(True)
-        self.timer.timeout.connect(self._on_timer)
-        self.tick(force=True)      # set the icon before showing the tray
+        self.update_tray_icon()    # set the icon before showing the tray
         self.tray.show()
-        self._schedule()
+        watch_foreground(self._on_foreground)
+
+    def _on_foreground(self):
+        # Clicking the taskbar raises it over the clock; go back on top at once.
+        for delay in self.RAISE_DELAYS_MS:
+            QTimer.singleShot(delay, self.reposition)
 
     def _schedule(self):
-        # wake just after each second boundary
-        self.timer.start(1000 - datetime.now().microsecond // 1000 + 15)
+        # wake just after each second boundary, or sooner while hidden
+        delay = 1000 - datetime.now().microsecond // 1000 + 15
+        if not self.isVisible():
+            delay = min(delay, self.HIDDEN_POLL_MS)
+        self.timer.start(delay)
 
     def _on_timer(self):
         self.tick()
@@ -964,6 +1025,8 @@ class ClockWidget(QWidget):
         self.reposition()
 
     def update_tray_icon(self):
+        if self.tray is None:      # still starting
+            return
         now = datetime.now(ZoneInfo(self.cfg["tz"]))
         key = (now.year, now.month, now.day, self.cfg["persian_digits"], self.cfg["tz"])
         if key == self._last_day:
@@ -1093,6 +1156,8 @@ class ClockWidget(QWidget):
         menu.addAction("خروج", self.quit)
 
     def toggle_calendar(self, anchor):
+        if self.calendar is None:  # still starting
+            return
         if self.calendar.isVisible():
             self.calendar.hide()
         elif time.monotonic() - self.calendar.closed_at > 0.3:
@@ -1109,6 +1174,8 @@ class ClockWidget(QWidget):
             self.toggle_calendar(QCursor.pos())
 
     def contextMenuEvent(self, e):
+        if self.calendar is None:  # still starting
+            return
         menu = QMenu(self)
         menu.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         self.build_menu(menu)
@@ -1163,18 +1230,24 @@ def main():
         except Exception:
             pass
     app = QApplication(sys.argv)
-    load_bundled_fonts()
-    icon_file = resource_path("icon.ico")
-    if os.path.exists(icon_file):
-        app.setWindowIcon(QIcon(icon_file))
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName(APP_NAME)
-    ui_font = QFont()
-    ui_font.setFamilies(UI_FONT_FAMILIES)
-    ui_font.setPointSize(UI_FONT_SIZE_PT)
     app.setLayoutDirection(Qt.RightToLeft)
-    app.setFont(ui_font)
     clock = ClockWidget()  # keep a reference
+    clock.repaint()        # draw now, before the slower setup below
+
+    def finish_startup():
+        load_bundled_fonts()
+        icon_file = resource_path("icon.ico")
+        if os.path.exists(icon_file):
+            app.setWindowIcon(QIcon(icon_file))
+        ui_font = QFont()
+        ui_font.setFamilies(UI_FONT_FAMILIES)
+        ui_font.setPointSize(UI_FONT_SIZE_PT)
+        app.setFont(ui_font)
+        clock.finish_startup()
+
+    QTimer.singleShot(0, finish_startup)
     return app.exec()
 
 
