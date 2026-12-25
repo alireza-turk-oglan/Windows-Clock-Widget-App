@@ -11,15 +11,18 @@ import threading
 from datetime import date, datetime
 from zoneinfo import ZoneInfo, available_timezones
 
-from PySide6.QtCore import Qt, QTimer, QPoint, QRect
-from PySide6.QtGui import (QPainter, QColor, QFont, QFontMetrics, QIcon,
+from PySide6.QtCore import Qt, QTimer, QPoint, QRect, QEvent, Signal
+from PySide6.QtGui import (QPainter, QColor, QFont, QFontMetrics, QIcon, QImage,
                            QPixmap, QActionGroup, QGuiApplication, QCursor,
                            QFontDatabase)
 from PySide6.QtWidgets import (QApplication, QWidget, QMenu, QSystemTrayIcon,
                                QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
                                QGroupBox, QComboBox, QRadioButton, QButtonGroup,
                                QCheckBox, QSpinBox, QSlider, QPushButton, QLabel,
-                               QGridLayout, QMessageBox)
+                               QGridLayout, QMessageBox, QTabWidget, QColorDialog,
+                               QFileDialog, QFrame)
+
+import jalali_lockscreen as lockscreen
 
 # Menu and dialog fonts; the first one installed wins.
 UI_FONT_FAMILIES = ["Mikhak", "Mikhak FD", "Segoe UI", "Tahoma"]
@@ -129,6 +132,25 @@ def format_now(cfg, now=None):
     return t, d, tip
 
 
+def lock_texts(cfg):
+    """Return (date, time) for the lock screen; time is "" when turned off."""
+    try:
+        tz = ZoneInfo(cfg["tz"])
+    except Exception:
+        tz = ZoneInfo("Asia/Tehran")
+    now = datetime.now(tz)
+    jy, jm, jd = gregorian_to_jalali(now.year, now.month, now.day)
+    d = f"{J_WEEKDAYS[now.weekday()]} ، {jd:02d} {J_MONTHS[jm - 1]} {jy}"
+    hour, suffix = now.hour, ""
+    if not cfg["hour24"]:
+        hour, suffix = hour % 12 or 12, " ق.ظ" if hour < 12 else " ب.ظ"
+    # Keep the hour before the minute inside Persian text.
+    t = f"\u202d{hour:02d} : {now.minute:02d}\u202c{suffix}" if cfg["lock_time"] else ""
+    if cfg["persian_digits"]:
+        d, t = d.translate(FA_DIGITS), t.translate(FA_DIGITS)
+    return d, t
+
+
 # --- Configuration ------------------------------------------------------------
 DEFAULTS = {
     "tz": "Asia/Tehran",
@@ -144,6 +166,18 @@ DEFAULTS = {
     "cover_width": 96,       # minimum width
     "cal_font": "Vazir",     # "" uses the application font
     "cal_font_size": 12,     # points
+    "lock_enabled": False,   # date and time on the lock screen
+    "lock_style": lockscreen.DEFAULT_STYLE,
+    "lock_time": True,       # False shows only the date
+    "lock_font": "",         # "" uses the default font
+    "lock_time_font": "",    # "" uses the same font as the date
+    "lock_scale": 100,       # percent
+    "lock_x": 50,            # percent, 0 is the left edge
+    "lock_y": 50,            # percent, 0 is the top edge
+    "lock_blur": 70,         # percent, behind the glass
+    "lock_bg_blur": 0,       # percent, the whole picture
+    "lock_colors": {},       # {style: {role: "#rrggbb"}}; replaced, never modified
+    "lock_image": "",        # "" uses the user's lock screen picture
 }
 
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
@@ -479,18 +513,222 @@ def is_light_theme():
     return _theme_cache[1]
 
 
+# --- Lock screen preview ------------------------------------------------------
+class LockPreview(QWidget):
+    """Live picture of the lock screen; the text can be dragged with the mouse."""
+    DRAG_WIDTH = 1280       # a smaller picture keeps dragging and browsing smooth
+
+    def __init__(self, dialog, parent=None):
+        super().__init__(parent)
+        self.dialog = dialog
+        self.setLayoutDirection(Qt.LeftToRight)
+        self.setMouseTracking(True)
+        self.setToolTip("نوشته را با ماوس بکشید")
+        self._bases = {}               # size: (key, background)
+        self._image = None
+        self._grab = None              # mouse position and block place at the start
+        self._redraw = QTimer(self)    # joins many changes into one redraw
+        self._redraw.setSingleShot(True)
+        self._redraw.timeout.connect(self._render)
+
+    def refresh(self):
+        self._redraw.start(0)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.refresh()
+
+    def _background(self, size):
+        cfg = self.dialog.clock.cfg
+        key = cfg["lock_image"] or self.dialog.clock.lock.original
+        try:
+            key = (key, os.path.getmtime(key))
+        except OSError:                # no picture saved yet
+            key = (key, 0)
+        if self._bases.get(size, (None,))[0] != key:
+            self._bases[size] = (key, lockscreen.cover(QImage(key[0]), *size))
+        return self._bases[size][1]
+
+    def _render(self):
+        ratio = self.devicePixelRatioF()
+        w, h = self.width() * ratio, self.height() * ratio
+        busy = self._grab or self.dialog._browsed
+        if busy and w > self.DRAG_WIDTH:
+            w, h = self.DRAG_WIDTH, h * self.DRAG_WIDTH / w
+        cfg = self.dialog.clock.cfg
+        self._image = lockscreen.render(self._background((round(w), round(h))),
+                                        cfg, *lock_texts(cfg))
+        self.update()
+
+    def paintEvent(self, _):
+        if self._image is not None:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawImage(self.rect(), self._image)
+
+    def _layout(self):
+        cfg = self.dialog.clock.cfg
+        return lockscreen.layout(self.width(), self.height(), cfg, *lock_texts(cfg))[1:]
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self._layout()[0].contains(e.position()):
+            cfg = self.dialog.clock.cfg
+            self._grab = (e.position(), cfg["lock_x"], cfg["lock_y"])
+            self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self, e):
+        rect, free_w, free_h = self._layout()
+        if self._grab is None:
+            inside = rect.contains(e.position())
+            self.setCursor(Qt.OpenHandCursor if inside else Qt.ArrowCursor)
+            return
+        start, x, y = self._grab
+        moved = e.position() - start
+        self.dialog.move_block(*(
+            self._snap(v + 100 * d / free) if free else v
+            for v, d, free in ((x, moved.x(), free_w), (y, moved.y(), free_h))))
+
+    @staticmethod
+    def _snap(v):
+        """Stick to the edges and the middle when close to them."""
+        return next((s for s in (0, 50, 100) if abs(v - s) < 1.5), v)
+
+    def mouseReleaseEvent(self, e):
+        if self._grab is not None and e.button() == Qt.LeftButton:
+            self._grab = None
+            self.setCursor(Qt.OpenHandCursor)
+            self.refresh()             # once more in full detail
+
+
+class LiveCombo(QComboBox):
+    """Combo box that reports the item under the cursor while its list is open."""
+    browsing = Signal(object)          # data of the highlighted item
+    browsed = Signal()                 # the list was closed, with or without a choice
+
+    def __init__(self):
+        super().__init__()
+        self._open = False
+        self.highlighted.connect(self._on_highlighted)
+        self.view().installEventFilter(self)
+        self.view().viewport().installEventFilter(self)
+
+    def _on_highlighted(self, i):
+        if self._open:
+            self.browsing.emit(self.itemData(i))
+
+    def showPopup(self):
+        self._open = True
+        super().showPopup()
+
+    def eventFilter(self, watched, e):
+        # Hide also covers a click elsewhere, which does not call hidePopup().
+        if e.type() == QEvent.Hide and watched is self.view() and self._open:
+            self._open = False
+            self.browsed.emit()
+        elif e.type() == QEvent.Wheel and self._open:
+            # The list moves under a resting cursor.
+            QTimer.singleShot(0, self._highlight_under_cursor)
+        return super().eventFilter(watched, e)
+
+    def _highlight_under_cursor(self):
+        view = self.view()
+        index = view.indexAt(view.viewport().mapFromGlobal(QCursor.pos()))
+        if self._open and index.isValid() and index != view.currentIndex():
+            view.setCurrentIndex(index)
+            self._on_highlighted(index.row())
+
+
+class LockEditor(QDialog):
+    """The lock screen in full size, with the settings in a panel on top."""
+    STEPS = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0),
+             Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}
+
+    def __init__(self, dialog, controls):
+        super().__init__(dialog)
+        self.dialog = dialog
+        self.preview = LockPreview(dialog, self)
+        self.panel = QFrame(self)
+        self.panel.setAutoFillBackground(True)
+        self.panel.setFrameShape(QFrame.StyledPanel)
+        root = QVBoxLayout(self.panel)
+        hint = QLabel("نوشته را با ماوس بکشید یا با کلیدهای جهت جابه‌جا کنید.\n"
+                      "H: پنهان یا نمایش پنل    Esc: بازگشت")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+        root.addWidget(controls)
+        controls.show()
+        row = QHBoxLayout()
+        side = QPushButton("پنل به طرف دیگر")
+        hide = QPushButton("پنهان کردن پنل")
+        back = QPushButton("بازگشت")
+        side.clicked.connect(self._other_side)
+        hide.clicked.connect(self._toggle_panel)
+        back.clicked.connect(self.close)
+        for b in (side, hide, back):
+            b.setAutoDefault(False)
+            row.addWidget(b)
+        root.addLayout(row)
+        self.on_left = True
+        self.setFocusPolicy(Qt.StrongFocus)
+        # The lock screen picture is made for the primary screen.
+        self.setGeometry(QGuiApplication.primaryScreen().geometry())
+        self.setWindowState(Qt.WindowFullScreen)
+        self.preview.refresh()
+        self.setFocus()
+
+    def _place(self):
+        self.preview.setGeometry(self.rect())
+        size = self.panel.sizeHint().boundedTo(self.size())
+        x = 24 if self.on_left else self.width() - size.width() - 24
+        self.panel.setGeometry(max(0, x), max(0, (self.height() - size.height()) // 2),
+                               size.width(), size.height())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._place()
+
+    def _other_side(self):
+        self.on_left = not self.on_left
+        self._place()
+
+    def _toggle_panel(self):
+        self.panel.setVisible(self.panel.isHidden())
+        self.setFocus()
+
+    def mousePressEvent(self, e):
+        self.setFocus()                # give the keys back to the editor
+
+    def keyPressEvent(self, e):
+        cfg = self.dialog.clock.cfg
+        if e.key() in self.STEPS:
+            step = 5 if e.modifiers() & Qt.ShiftModifier else 0.5
+            dx, dy = self.STEPS[e.key()]
+            self.dialog.move_block(cfg["lock_x"] + dx * step, cfg["lock_y"] + dy * step)
+        elif e.nativeVirtualKey() == 0x48 or e.key() == Qt.Key_H:   # any keyboard layout
+            self._toggle_panel()
+        else:
+            super().keyPressEvent(e)
+
+
 # --- Settings dialog ----------------------------------------------------------
 class SettingsDialog(QDialog):
+    PREVIEW = (400, 225)
     def __init__(self, clock):
         super().__init__(None)
         self.clock = clock
         self._syncing = False
         self._placed = False
+        self._browsed = None          # (key, value) before browsing an open list
         self.pending = {}             # previewed but not yet saved
         self.saved = dict(clock.cfg)  # restored on cancel
         self.setWindowTitle("تنظیمات ساعت شمسی")
-        self.setMinimumWidth(440)
-        root = QVBoxLayout(self)
+        self.setMinimumWidth(820)    # preview and controls side by side
+        outer = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs)
+        page = QWidget()
+        root = QVBoxLayout(page)
+        self._add_tab(page, "ساعت")
 
         g = QGroupBox("منطقه زمانی")
         gl = QVBoxLayout(g)
@@ -575,8 +813,11 @@ class SettingsDialog(QDialog):
             gl.addWidget(cb)
         root.addWidget(g)
 
-        g = QGroupBox("تقویم")
-        form = QFormLayout(g)
+        root.addStretch(1)
+
+        page = QWidget()
+        form = QFormLayout(page)
+        self._add_tab(page, "تقویم")
         self.cal_font = QComboBox()
         self.cal_font.addItem("پیش‌فرض", "")
         for family in QFontDatabase.families():
@@ -591,12 +832,12 @@ class SettingsDialog(QDialog):
         self.cal_size.valueChanged.connect(lambda v: self.apply("cal_font_size", v))
         form.addRow("فونت متن:", self.cal_font)
         form.addRow("اندازه فونت:", self.cal_size)
-        root.addWidget(g)
+        self.tabs.addTab(self._lock_page(), "صفحه لاک")
 
         self.auto = QCheckBox("اجرا همراه ویندوز")
         self.auto.toggled.connect(self._on_auto)
         self.auto.setVisible(IS_WIN)
-        root.addWidget(self.auto)
+        outer.addWidget(self.auto)
 
         btns = QHBoxLayout()
         reset = QPushButton("بازنشانی همه")
@@ -613,8 +854,239 @@ class SettingsDialog(QDialog):
         btns.addWidget(ok)
         btns.addWidget(self.apply_btn)
         btns.addWidget(close)
-        root.addLayout(btns)
+        outer.addLayout(btns)
         self.sync()
+
+    def _lock_page(self):
+        page = QWidget()
+        self.lock_page = QHBoxLayout(page)
+        self.lock_page.setSpacing(16)
+        root = QVBoxLayout()
+        self.lock_page.addLayout(root)
+        self.lock_on = QCheckBox("نمایش تاریخ و ساعت شمسی روی صفحه لاک ویندوز")
+        self.lock_on.toggled.connect(lambda on: self.apply("lock_enabled", on))
+        root.addWidget(self.lock_on)
+        self.preview = LockPreview(self)
+        self.preview.setFixedSize(*self.PREVIEW)
+        root.addWidget(self.preview)
+        full = QPushButton("تنظیم تمام‌صفحه")
+        full.clicked.connect(self._open_full_screen)
+        root.addWidget(full)
+        self.full_screen = None
+        self.lock_status = QLabel()
+        self.lock_status.setWordWrap(True)
+        self.clock.lock.status.connect(self._show_status)
+        root.addWidget(self.lock_status)
+        root.addStretch(1)
+        # Moved into the full screen editor while that is open.
+        self.lock_controls = self._lock_controls()
+        self.lock_page.insertWidget(1, self.lock_controls, 1)
+        return page
+
+    def _add_tab(self, page, title):
+        """Add a page that keeps its width in the middle of the wide dialog."""
+        page.setMaximumWidth(480)
+        tab = QWidget()
+        row = QHBoxLayout(tab)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(page)
+        self.tabs.addTab(tab, title)
+
+    def _lock_controls(self):
+        box = QWidget()
+        form = QFormLayout(box)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.lock_style = self._live_combo("lock_style")
+        for key, (name, *_) in lockscreen.STYLES.items():
+            self.lock_style.addItem(name, key)
+        form.addRow("استایل:", self.lock_style)
+
+        self.lock_fonts = {}
+        for key, label, default in (
+                ("lock_time_font", "فونت ساعت:", "همان فونت تاریخ"),
+                ("lock_font", "فونت تاریخ:", "پیش‌فرض (وزیر)")):
+            combo = self._live_combo(key)
+            combo.addItem(default, "")
+            for family in QFontDatabase.families():
+                combo.addItem(family, family)
+            combo.setMinimumWidth(120)
+            self.lock_fonts[key] = combo
+            form.addRow(label, combo)
+
+        self.lock_sliders = {}
+        for key, label, low, high in (("lock_scale", "اندازه:", 50, 200),
+                                      ("lock_blur", "بلر شیشه:", 0, 100),
+                                      ("lock_bg_blur", "بلر پس‌زمینه:", 0, 100)):
+            form.addRow(label, self._slider(key, low, high))
+
+        # Position: nine directions beside the two sliders. Physical left and
+        # right, hence left-to-right although the dialog is right-to-left.
+        place = QWidget()
+        place.setLayoutDirection(Qt.LeftToRight)
+        row = QHBoxLayout(place)
+        row.setContentsMargins(0, 0, 0, 0)
+        grid = QGridLayout()
+        grid.setSpacing(2)
+        self.place_buttons = {}
+        for i, arrow in enumerate("↖↑↗←•→↙↓↘"):
+            x, y = i % 3 * 50, i // 3 * 50
+            b = QPushButton(arrow)
+            b.setCheckable(True)
+            b.setFixedSize(32, 24)
+            b.clicked.connect(lambda _=False, x=x, y=y: self.move_block(x, y))
+            self.place_buttons[x, y] = b
+            grid.addWidget(b, i // 3, i % 3)
+        row.addLayout(grid)
+        axes = QVBoxLayout()
+        axes.addWidget(self._slider("lock_x", 0, 100, "↔"))
+        axes.addWidget(self._slider("lock_y", 0, 100, "↕"))
+        row.addLayout(axes, 1)
+        form.addRow("موقعیت:", place)
+
+        # One button per color; only those the chosen style uses are visible.
+        grid = QGridLayout()
+        self.color_buttons = []
+        for i in range(max(len(s[2]) for s in lockscreen.STYLES.values())):
+            b = QPushButton()
+            b.clicked.connect(lambda _=False, i=i: self._pick_color(i))
+            self.color_buttons.append(b)
+            grid.addWidget(b, i // 3, i % 3)
+        self.color_reset = QPushButton("رنگ‌های پیش‌فرض")
+        self.color_reset.clicked.connect(lambda: self._set_colors({}))
+        grid.addWidget(self.color_reset, 1, 2)
+        form.addRow("رنگ‌ها:", grid)
+
+        row = QHBoxLayout()
+        self.lock_image = QLabel()
+        choose = QPushButton("انتخاب…")
+        self.image_reset = QPushButton("عکس خود ویندوز")
+        choose.clicked.connect(self._pick_image)
+        self.image_reset.clicked.connect(lambda: self.apply("lock_image", ""))
+        row.addWidget(self.lock_image, 1)
+        row.addWidget(choose)
+        row.addWidget(self.image_reset)
+        form.addRow("پس‌زمینه:", row)
+
+        self.lock_time = QCheckBox("نمایش ساعت (خاموش = فقط تاریخ)")
+        self.lock_time.toggled.connect(lambda on: self.apply("lock_time", on))
+        form.addRow(self.lock_time)
+        return box
+
+    def _live_combo(self, key):
+        """Combo box that already shows an item while the open list is browsed."""
+        combo = LiveCombo()
+        combo.browsing.connect(lambda value: self._browse(key, value))
+        combo.browsed.connect(self._end_browse)
+        combo.activated.connect(lambda i: self.apply(key, combo.itemData(i)))
+        return combo
+
+    def _browse(self, key, value):
+        """Show a value without choosing it."""
+        if self._browsed is None:
+            self._browsed = (key, self.clock.cfg[key])
+        self.clock.cfg[key] = value
+        self._update_lock_page()
+
+    def _end_browse(self):
+        """Back to the value before; a choice made in the list is applied next."""
+        if self._browsed is not None:
+            key, value = self._browsed
+            self._browsed = None
+            self.clock.cfg[key] = value
+            self._update_lock_page()
+
+    def _slider(self, key, low, high, icon=""):
+        """Slider with its value beside it, for a lock screen percentage."""
+        box = QWidget()
+        box.setLayoutDirection(Qt.LeftToRight)
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        if icon:
+            row.addWidget(QLabel(icon))
+        slider = QSlider(Qt.Horizontal)
+        slider.setRange(low, high)
+        value = QLabel(f"{low} %")
+        value.setFixedWidth(44)
+        slider.valueChanged.connect(lambda v: value.setText(f"{v} %"))
+        slider.valueChanged.connect(lambda v: self.apply(key, v))
+        row.addWidget(slider, 1)
+        row.addWidget(value)
+        self.lock_sliders[key] = slider
+        return box
+
+    def move_block(self, x, y):
+        """Place the text; x and y are percentages of the free space."""
+        x, y = (max(0, min(100, round(v, 1))) for v in (x, y))
+        self._syncing = True               # both at once, with one redraw
+        self.lock_sliders["lock_x"].setValue(round(x))
+        self.lock_sliders["lock_y"].setValue(round(y))
+        self._syncing = False
+        self.pending["lock_x"] = self.clock.cfg["lock_x"] = x
+        self.apply("lock_y", y)
+
+    def _open_full_screen(self):
+        self.full_screen = LockEditor(self, self.lock_controls)
+        self.full_screen.exec()
+        # Take the controls back first; the editor would delete them with itself.
+        self.lock_page.insertWidget(1, self.lock_controls, 1)
+        self.lock_controls.show()
+        self.full_screen.deleteLater()
+        self.full_screen = None
+        self._update_lock_page()
+
+    def _show_status(self, message):
+        self.lock_status.setText("وضعیت: " + (message or "غیرفعال"))
+
+    def _window(self):
+        """Parent for further dialogs, so they open above the full screen editor."""
+        return self.full_screen or self
+
+    def _pick_color(self, i):
+        cfg = self.clock.cfg
+        role, (name, _) = list(lockscreen.style_roles(cfg).items())[i]
+        color = QColorDialog.getColor(lockscreen.style_colors(cfg)[role], self._window(),
+                                      f"رنگ {name}")
+        if color.isValid():
+            own = cfg["lock_colors"].get(lockscreen.style_key(cfg), {})
+            self._set_colors({**own, role: color.name()})
+
+    def _set_colors(self, colors):
+        """Replace the chosen colors of the current style."""
+        everything = dict(self.clock.cfg["lock_colors"])
+        everything.pop(lockscreen.style_key(self.clock.cfg), None)
+        if colors:
+            everything[lockscreen.style_key(self.clock.cfg)] = colors
+        self.apply("lock_colors", everything)
+
+    def _pick_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self._window(), "عکس پس‌زمینه صفحه لاک", "", "Images (*.jpg *.jpeg *.png *.bmp)")
+        if path:
+            self.apply("lock_image", os.path.normpath(path))
+
+    def _update_lock_page(self):
+        """Refresh the preview and everything that depends on the style."""
+        cfg = self.clock.cfg
+        colors = lockscreen.style_colors(cfg)
+        roles = list(lockscreen.style_roles(cfg).items())
+        for i, b in enumerate(self.color_buttons):
+            b.setVisible(i < len(roles))
+            if i < len(roles):
+                role, (name, _) = roles[i]
+                swatch = QPixmap(16, 16)
+                swatch.fill(colors[role])
+                b.setIcon(QIcon(swatch))
+                b.setText(name)
+        self.color_reset.setEnabled(lockscreen.style_key(cfg) in cfg["lock_colors"])
+        self.lock_image.setText(os.path.basename(cfg["lock_image"]) or "عکس خود ویندوز")
+        self.image_reset.setEnabled(bool(cfg["lock_image"]))
+
+        glass = "panel" in colors          # only glass styles have it
+        self.lock_sliders["lock_blur"].setEnabled(glass)
+        self.lock_fonts["lock_time_font"].setEnabled("time" in colors)
+        for place, b in self.place_buttons.items():
+            b.setChecked(place == (cfg["lock_x"], cfg["lock_y"]))
+        (self.full_screen.preview if self.full_screen else self.preview).refresh()
 
     def _radios(self, layout, key, options):
         group = QButtonGroup(self)
@@ -644,7 +1116,9 @@ class SettingsDialog(QDialog):
         self.apply_btn.setEnabled(True)
         if key != "autostart":        # the registry is only written on save
             self.clock.cfg[key] = value
-            self.clock.refresh()
+            if not key.startswith("lock_"):
+                self.clock.refresh()
+            self._update_lock_page()
 
     def _on_font(self, v):
         if self._syncing:
@@ -666,6 +1140,8 @@ class SettingsDialog(QDialog):
             set_autostart(autostart)
         save_config(self.clock.cfg)
         self.saved = dict(self.clock.cfg)
+        if changes:
+            self.clock.lock.configure(self.saved)
 
     def _ok(self):
         self.commit()
@@ -685,6 +1161,7 @@ class SettingsDialog(QDialog):
         self.apply_btn.setEnabled(True)
         self.clock.cfg.update(DEFAULTS)
         self.clock.refresh()
+        self._update_lock_page()
 
     def sync(self):
         """Load the saved settings into the widgets."""
@@ -694,6 +1171,8 @@ class SettingsDialog(QDialog):
         self._syncing = True
         self.auto.setChecked(is_autostart())
         self._syncing = False
+        self._update_lock_page()
+        self._show_status(self.clock.lock.message)
         self.apply_btn.setEnabled(False)
 
     def _show_values(self, c):
@@ -713,6 +1192,13 @@ class SettingsDialog(QDialog):
             cb.setChecked(bool(c[key]))
         self.cal_font.setCurrentIndex(max(0, self.cal_font.findData(c["cal_font"])))
         self.cal_size.setValue(int(c["cal_font_size"]))
+        self.lock_on.setChecked(bool(c["lock_enabled"]))
+        self.lock_time.setChecked(bool(c["lock_time"]))
+        self.lock_style.setCurrentIndex(self.lock_style.findData(lockscreen.style_key(c)))
+        for key, combo in self.lock_fonts.items():
+            combo.setCurrentIndex(max(0, combo.findData(c[key])))
+        for key, slider in self.lock_sliders.items():
+            slider.setValue(round(c[key]))
         self._syncing = False
 
     def showEvent(self, e):
@@ -965,6 +1451,7 @@ class ClockWidget(QWidget):
         self._last_day = None
         self.settings = None
         self.tray = self.calendar = None
+        self.lock = lockscreen.LockScreen(os.path.join(CONFIG_DIR, "lockscreen"), self)
 
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
@@ -989,6 +1476,10 @@ class ClockWidget(QWidget):
         self.update_tray_icon()    # set the icon before showing the tray
         self.tray.show()
         watch_foreground(self._on_foreground)
+        self.lock.configure(self.cfg)
+        app = QApplication.instance()
+        # Must run before Windows ends the session, hence the direct connection.
+        app.commitDataRequest.connect(lambda _: self.lock.suspend(), Qt.DirectConnection)
 
     def _on_foreground(self):
         # Clicking the taskbar raises it over the clock; go back on top at once.
@@ -1004,6 +1495,8 @@ class ClockWidget(QWidget):
 
     def _on_timer(self):
         self.tick()
+        size = QGuiApplication.primaryScreen().size() * self.dpr()
+        self.lock.poll(lock_texts, (size.width(), size.height()))
         self._schedule()
 
     def dpr(self):
@@ -1126,9 +1619,12 @@ class ClockWidget(QWidget):
             dialog.saved[key] = value
             dialog.pending.pop(key, None)
             dialog._show_values(self.cfg)
+            dialog._update_lock_page()
             save_config(dialog.saved)
+            self.lock.configure(dialog.saved)
         else:
             save_config(self.cfg)
+            self.lock.configure(self.cfg)
         self.refresh()
 
     def build_menu(self, menu):
@@ -1205,6 +1701,7 @@ class ClockWidget(QWidget):
 
     def quit(self):
         self.tray.hide()
+        self.lock.suspend()
         QApplication.instance().quit()
 
 

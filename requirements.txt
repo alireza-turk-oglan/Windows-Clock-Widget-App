@@ -1,2 +1,3 @@
 PySide6-Essentials>=6.6
 tzdata
+winrt-Windows.System.UserProfile[all]>=3.0; sys_platform == "win32"
